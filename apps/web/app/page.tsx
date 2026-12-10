@@ -713,6 +713,12 @@ export default function Home() {
       setEditableDays([])
     }
     setTripSaved(trip.saved || false)
+    // A different trip's chat has nothing to do with this one — without this,
+    // switching trips from the sidebar left the previous trip's agent
+    // conversation (and any pending checkpoint) showing on top of the new one.
+    setAgentMessages([])
+    setAgentCheckpoint(null)
+    setAgentTrace([])
     window.history.replaceState({}, '', `?trip=${id}`)
     isRestoringRef.current = false
     // Land on the actual map/itinerary, not the composer/search — that's what
@@ -871,7 +877,20 @@ export default function Home() {
     }))
     setItinerary({ days: normalized })
     setEditableDays(normalized)
-    if (data.places?.length) setPlaces(data.places)
+    if (data.places?.length) {
+      // Merge, don't replace: a targeted edit ("fit in Pink Street") correctly
+      // leaves OTHER unplaced saves untouched — but data.places only ever
+      // contains what ended up in the itinerary, so a flat replace would make
+      // every other still-unplaced save vanish from "Also saved" even though
+      // its row is untouched in the database (confirmed this would happen:
+      // finalizeItinerary's `places` return is built purely from the output
+      // itinerary, nothing else).
+      setPlaces(prev => {
+        const placedNames = new Set(data.places!.map((p: any) => String(p.name || '').toLowerCase().trim()))
+        const stillUnplaced = prev.filter(p => !placedNames.has(String(p.name || '').toLowerCase().trim()))
+        return [...stillUnplaced, ...data.places!]
+      })
+    }
     await supabase.from('trips').update({ itinerary: { days: normalized } }).eq('id', id)
     window.history.replaceState({}, '', `?trip=${id}`)
   }
@@ -2493,7 +2512,14 @@ export default function Home() {
                   <PlaceSearch
                     tripId={tripId || ''}
                     destination={destination}
-                    onSaved={place => setPlaces(prev => [...prev, place])}
+                    onSaved={place => {
+                      setPlaces(prev => [...prev, place])
+                      // Surface the one way to actually get this into the
+                      // itinerary — without this, a place saved here just
+                      // sits in "Also saved" until the user happens to
+                      // remember the floating Ask Mapture button exists.
+                      setShowAskMapture(true)
+                    }}
                   />
                 </div>
                 {unscheduledPlaces.length > 0 && (
@@ -3044,7 +3070,12 @@ export default function Home() {
         )
       })()}
 
-      {/* Persistent AI assist — small footprint, not a page takeover */}
+      {/* Persistent AI assist — small footprint, not a page takeover. This is
+          the ONLY way to reach the agent once a trip is saved+built (the
+          whole build form above is gone by then) — easy to miss as a plain
+          static pill, so it picks up a badge + a direct suggestion chip once
+          there's something concrete it could do (saves still waiting to be
+          fit in), rather than relying on the user remembering it's there. */}
       {itinerary?.days && !viewOnly && (
         <>
           <button
@@ -3053,6 +3084,11 @@ export default function Home() {
           >
             <Sparkles size={15} strokeWidth={2} className="text-[#3D5AFE]" />
             Ask Mapture
+            {unscheduledPlaces.length > 0 && !showAskMapture && (
+              <span className="flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full bg-[#3D5AFE] text-[10px] font-bold">
+                {unscheduledPlaces.length}
+              </span>
+            )}
           </button>
 
           {showAskMapture && (
@@ -3067,9 +3103,19 @@ export default function Home() {
               </div>
               <div ref={agentChatRef} className="flex-1 overflow-y-auto p-3 space-y-2" style={{ minHeight: 160 }}>
                 {agentMessages.length === 0 && (
-                  <p className="text-xs text-[#6B6B6B] p-1 leading-relaxed">
-                    Ask me to adjust your trip — "make Shibuya its own day," "what's a good order for these stops," "swap day 2 and day 3."
-                  </p>
+                  <>
+                    <p className="text-xs text-[#6B6B6B] p-1 leading-relaxed">
+                      Ask me to adjust your trip — "make Shibuya its own day," "what's a good order for these stops," "swap day 2 and day 3."
+                    </p>
+                    {unscheduledPlaces.length > 0 && (
+                      <button
+                        onClick={() => handleAgentSend('Fit in my saved places')}
+                        className="w-full text-left text-xs px-3 py-2 mt-1 border border-[#E5E5E5] rounded-lg text-[#3D5AFE] hover:border-[#3D5AFE] transition-colors"
+                      >
+                        Fit in my {unscheduledPlaces.length} saved place{unscheduledPlaces.length > 1 ? 's' : ''} →
+                      </button>
+                    )}
+                  </>
                 )}
                 {agentMessages.map((msg, i) => (
                   <div

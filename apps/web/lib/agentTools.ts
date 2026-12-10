@@ -147,12 +147,13 @@ export async function executeAgentTool(
   name: string,
   args: any,
   ctx: AgentContext,
+  opts?: { isBuild?: boolean },
 ): Promise<any> {
   try {
     if (name === 'search_places') return await searchPlaces(args, ctx)
     if (name === 'check_day_route') return checkDayRoute(args)
     if (name === 'raise_checkpoint') return args // handled by the route loop
-    if (name === 'finalize_itinerary') return await finalizeItinerary(args, ctx)
+    if (name === 'finalize_itinerary') return await finalizeItinerary(args, ctx, opts)
     return { error: `unknown tool: ${name}` }
   } catch (e: any) {
     console.error('agent tool failed:', name, e?.message)
@@ -319,7 +320,9 @@ async function fillIdleGaps(stops: any[], ctx: AgentContext): Promise<any[]> {
 async function finalizeItinerary(
   args: { summary: string; days: any[] },
   ctx: AgentContext,
+  opts?: { isBuild?: boolean },
 ): Promise<FinalizeResult> {
+  const isBuild = opts?.isBuild ?? true
   const rawDays = Array.isArray(args.days) ? args.days : []
   const known = ctx.knownPlaces ?? new Map()
   const norm = (n: string) => (n || '').trim().toLowerCase()
@@ -385,20 +388,34 @@ async function finalizeItinerary(
     // check_day_route but doesn't always do it (or rewrites the day afterward
     // without re-checking). Guarantee it here instead of just hoping — search
     // for one real thing to do and drop it in the gap rather than shipping
-    // dead time.
-    stops = await fillIdleGaps(stops, ctx)
-    // fillIdleGaps can itself insert a stop at a time that collides with an
-    // existing one — spread once more.
-    stops = spreadCollidingTimes(stops)
+    // dead time. Build-path only: an edit request ("add a rooftop bar to day
+    // 2") should touch only what was asked — confirmed directly this was
+    // silently stuffing 2-3 unrequested stops into any edit that touched a
+    // sparse day, on both gpt-5.1 and gpt-4o-mini (a finalizeItinerary bug,
+    // not a model one — editPrompt already tells the model "apply ONLY the
+    // requested change", but this ran unconditionally after regardless of
+    // what the model actually returned).
+    if (isBuild) {
+      stops = await fillIdleGaps(stops, ctx)
+      // fillIdleGaps can itself insert a stop at a time that collides with an
+      // existing one — spread once more.
+      stops = spreadCollidingTimes(stops)
+    }
     return { day: d.day, title: d.title || `Day ${d.day}`, stops }
   }))
 
   // Guarantee every saved place survives — the model can silently drop one
   // when restating a large itinerary, which is a worse outcome than placing
   // it at an imperfect time. Append any missing one to the lightest day.
+  // Build-path only, same reasoning as isBuild above: the edit path's own
+  // prompt now explicitly tells the model when to place a saved place and
+  // when to leave it off ("only if the request means adding them") — this
+  // safety net was overriding that and silently re-adding it regardless,
+  // confirmed directly (asked only to "swap day 1 and 3", got two unrequested
+  // saved places appended to day 1 anyway).
   const placedNames = new Set(finalDays.flatMap((d: any) => d.stops.map((s: any) => norm(s.name))))
   for (const [key, info] of known) {
-    if (!info.mustKeep || placedNames.has(key)) continue
+    if (!isBuild || !info.mustKeep || placedNames.has(key)) continue
     const target = finalDays.reduce((a: any, b: any) => (a.stops.length <= b.stops.length ? a : b))
     const category = info.category || 'activity'
     target.stops.push({

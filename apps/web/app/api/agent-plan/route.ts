@@ -49,12 +49,27 @@ export async function POST(req: Request) {
     knownPlaces,
   }
 
+  // Saved places not yet anywhere on the itinerary — e.g. added via the
+  // "Also saved" panel after the trip was already built. Without surfacing
+  // these, the model has no way to know they exist, so a request like "fit
+  // in my new saves" could only ever fall back to finalizeItinerary's crude
+  // safety-net append (whichever day currently has the fewest stops) instead
+  // of a real, position-aware placement.
+  const itineraryNames = new Set(
+    (currentItinerary?.days || []).flatMap((d: any) => (d.stops || []).map((s: any) => String(s.name || '').trim().toLowerCase())),
+  )
+  const unplacedSaves = (savedPlaces || []).filter((p: any) => !itineraryNames.has(String(p.name || '').trim().toLowerCase()))
+
   const editPrompt = `You are a friendly travel planner adjusting an EXISTING itinerary for ${tripDescription} (${stopsPerDay} stops/day, ${vibe} pace).${timeConstraints}
 
 Current itinerary (real, already-planned):
 ${JSON.stringify((currentItinerary?.days || []).map((d: any) => ({ day: d.day, title: d.title, stops: d.stops.map((s: any) => ({ name: s.name, time: s.time, category: s.category, note: s.note })) })), null, 2)}
+${unplacedSaves.length > 0 ? `
+Saved but NOT yet placed on any day:
+${JSON.stringify(unplacedSaves.map((p: any) => ({ name: p.name, category: p.category, note: p.description || p.note })), null, 2)}
+Only place these if the user's request means adding them (e.g. "fit in my saves", "add what I just saved", or they name one specifically) — otherwise leave them off, same as any other change they didn't ask for.` : ''}
 
-Apply ONLY the change the user asks for ("swap day 2 and 3", "add a bar to day 1 evening", "make Shibuya its own day", "reorder day 1"). Do not invent an unrelated itinerary.
+Apply ONLY the change the user asks for ("swap day 2 and 3", "add a bar to day 1 evening", "make Shibuya its own day", "reorder day 1", "fit in my saves"). Do not invent an unrelated itinerary.
 
 Reply with the FULL updated itinerary — every day, every stop, modified and unmodified — as a \`\`\`json block:
 {"days":[{"day":1,"title":"Area","stops":[{"time":"9:00 AM","name":"Exact real name","category":"cafe|restaurant|bar|activity|museum|landmark|park|shopping|nightlife|other","note":"one sentence","suggested":false}]}]}
@@ -138,7 +153,7 @@ ${toolRules}`
             emit({ type: 'done', reply: prose || 'I could not apply that change — try rephrasing?', itinerary: null, places: [] })
             return
           }
-          const finalized = await executeAgentTool('finalize_itinerary', { summary: prose, days }, ctx) as FinalizeResult
+          const finalized = await executeAgentTool('finalize_itinerary', { summary: prose, days }, ctx, { isBuild: false }) as FinalizeResult
           emit({ type: 'done', reply: prose || 'Updated your itinerary.', itinerary: { days: finalized.days }, places: finalized.places })
           return
         }
